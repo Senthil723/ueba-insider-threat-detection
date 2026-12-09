@@ -15,7 +15,8 @@ history instead of one global rule. This project:
 1. Builds one feature row per user per day from logon, USB and file-copy logs.
 2. Compares each day with that user's earlier days (per-user z-scores).
 3. Scores days with an Isolation Forest and ranks users by their highest daily score.
-4. Evaluates the ranking against the dataset's answer key.
+4. Evaluates the retrospective user ranking and, separately, whether scored
+   user-days overlap the dataset's attack windows.
 5. Analyses false positives and what an analyst would check.
 
 ## Data
@@ -26,8 +27,9 @@ It is a "dense needle" dataset: 70 of the 1,000 users are planted insiders,
 far more than a real organization would have.
 
 I use three logs: `logon.csv`, `device.csv` and `file.csv`, covering about
-17 months. The answer key is used **only for evaluation**, never for training
-or for choosing settings.
+17 months. The answer key was not used to train the model or choose the
+original scoring settings. The later attack-window checks are retrospective
+evaluation diagnostics.
 
 > Copyright (c) 2011 ExactData, LLC, All Rights Reserved. The data is **not**
 > redistributed in this repository. Download it from KiltHub (search "Insider
@@ -46,10 +48,17 @@ The mapping says what the behavior resembles. It does not prove an attack.
 
 ## Results (version 1)
 
-The design was fixed and committed **before** the first comparison with the
-answer key (see the commit history and `docs/design-decisions.md`).
+The original scoring design was fixed and committed **before** the first
+comparison with the answer key (see the commit history and
+`docs/design-decisions.md`). The attack-window checks below were added later
+as retrospective diagnostics; they did not change the scores or ranking.
 
-1,000 users, 70 insiders. Users are ranked by their highest daily anomaly score.
+### Retrospective user ranking
+
+1,000 users, 70 insiders. Users are ranked by their highest daily anomaly score
+over the full dataset. An insider counts as found even if that user's selected
+highest-scoring day falls outside the recorded attack window. These numbers
+measure retrospective user ranking, not whether an alert fired during an attack.
 
 | Top k | Insiders found | Precision | Recall | Random picking finds |
 |-------|----------------|-----------|--------|----------------------|
@@ -93,6 +102,74 @@ baselines (11 and 13 earlier days). Two were real deviations from long
 baselines, so they would still deserve a look from an analyst. Details are in
 `docs/false-positive-analysis.md`.
 
+### Selected alert day and attack window
+
+For each insider in the top k, the selected highest-scoring day was compared
+with that user's answer-key start and end dates (inclusive). The three day
+columns partition the insider count; non-insiders are excluded from them.
+
+| Top k | Insiders found | Day before window | Day in window | Day after window |
+|-------|----------------|-------------------|---------------|------------------|
+| 10    | 10             | 5                 | 4             | 1                |
+| 25    | 24             | 11                | 10            | 3                |
+| 50    | 46             | 15                | 28            | 3                |
+| 100   | 59             | 18                | 38            | 3                |
+| 200   | 68             | 22                | 43            | 3                |
+
+A date overlap is not proof that a malicious event occurred on that day.
+This is still a retrospective, one-alert-per-user view; the separate daily
+queue analysis below uses scored user-days instead.
+
+### Illustrative retrospective daily queue
+
+For each calendar day with scored user-days, a separate analysis takes up to
+the 10 highest anomaly scores for that day. The same user can enter the queue
+on more than one day. A queued row counts as in-window only when its user is a
+planted insider and that day falls within the answer-key dates.
+
+At a daily queue size of 10, there were 491 scored days and 4,904 selected
+user-day alerts. Of those, 299 fell within an insider's recorded window;
+65 of the 70 insiders had at least one such queued day. Among those 65 users,
+the median first in-window queued day was 2 calendar days after the recorded
+start. The 299 rows count user-day overlaps and can include repeated alerts
+for the same insider. A daily capacity of 10 is illustrative, not a validated
+threshold or a live alerting policy: the
+model was fitted on the full dataset before this retrospective evaluation.
+
+## Exploratory time-split check
+
+This later check uses the same features and fixed model settings, but fits the
+forest only on eligible user-days through **2010-09-14**, the calendar midpoint
+of eligible feature dates chosen without the answer key. It scores only later
+user-days, from 2010-09-15 to 2011-05-17, and writes separate output files so
+the original version 1 results remain available. The standard pipeline runner
+above produces the original version 1 run; this check is a separate command.
+
+The forest trained on 167,707 user-days and scored 152,565 later user-days
+from 938 users. Evaluation uses the **48 answer-key insiders whose attack
+windows overlap the scored period**. Among the top 50 ranked users, 38 were
+members of that cohort; their selected days were in-window for 24, before for
+13, and after for 1. ROC AUC was 0.975. A retrospective daily top-10 queue
+selected 2,444 user-day alerts across 245 scored days: 203 selected rows were
+in-window, and 44 of the 48 eligible insiders had at least one in-window row.
+The median first such queued day was 2 calendar days after the recorded window
+start among those 44 users.
+
+Run it after creating `features_baseline.csv`. Set `UEBA_OUTPUT_DIR` to the
+folder containing that file if you used a custom output path:
+
+```
+python src/model.py --train-through 2010-09-14 --temporal-output-dir path/to/temporal-output
+python src/evaluate.py --alerts path/to/temporal-output/alerts_users.csv --scored path/to/temporal-output/features_scored.csv --answers path/to/insiders.csv
+```
+
+`--temporal-output-dir` is optional; by default, the model writes to
+`temporal_train_through_2010-09-14` under `UEBA_OUTPUT_DIR`. The evaluator
+infers the eligible answer-key cohort from the scored date range. This is one
+time-split test on the same synthetic dataset, not external validation or a
+prospective live-alert estimate. Its 48-person cohort differs from the
+70-person full-period cohort used in the version 1 tables.
+
 ## Analyst dashboard
 
 A local, SIEM-style dashboard (Streamlit) shows the results the way an analyst
@@ -113,45 +190,62 @@ The dashboard runs **locally only**, because the dataset licence does not allow
 publishing the data. User IDs are anonymized by default, and the screenshots
 below show no real IDs or raw rows.
 
-![Overview](docs/images/overview.png)
-![Alert detail](docs/images/alert-detail.png)
-![Evaluation](docs/images/evaluation.png)
+![Overview](docs/images/overview-1.png.png)
+![Alert detail](docs/images/alert-detail-1.png.png)
+![Evaluation](docs/images/evaluation.png.png)
 
 ## Limitations
 
 - Synthetic, dense-needle data: real-world precision would be far lower
   because real insiders are much rarer. These numbers are not a real-world estimate.
 - Results come from a single run on one dataset.
-- Scoring is at the user level, not the day level.
+- The original top-k and ROC AUC results rank users by their highest-scoring
+  day. The separate daily queue numbers are retrospective user-day results.
 - Logon, USB and file-copy logs cannot see most of scenario 3.
 - Features follow the behaviors the dataset readme lists as detectable.
 - Minimum history of 10 days is too low for stable scores in a user's first weeks.
 
 ## How to run
 
-Requirements: Python 3.13, pandas, scikit-learn and Streamlit
+Tested with Python 3.12, pandas, scikit-learn and Streamlit
 (`pip install -r requirements.txt`).
 
-1. Download the r4.2 data and the answer key, and extract only `logon.csv`,
-   `device.csv`, `file.csv` and `insiders.csv`.
-2. Set the folder paths at the top of each script (they point to my local
-   folders; change them to yours).
-3. Run in this order:
+1. Download the r4.2 data and the answer key, and extract `logon.csv`,
+   `device.csv`, `file.csv` and `insiders.csv` outside the repository.
+2. Run the pipeline from the project folder. It runs feature extraction,
+   baseline scoring, the model, explanations, and evaluation in order:
 
 ```
-python src/features.py          # one row per user per day
-python src/baseline.py          # per-user z-scores
-python src/model.py             # Isolation Forest scores and ranked users
-python src/evaluate.py          # compare with the answer key (counts only)
-python src/error_analysis.py    # false positives, scenario 3
-python src/naive_baseline.py    # global-rule comparison
-python src/zscore_baseline.py   # z-score-only comparison
-python src/explain.py           # plain-language reasons (optional: 40 50 for ranks 41-50)
-python -m streamlit run src/app.py   # local analyst dashboard
+python src/run_pipeline.py --data-dir path/to/r4.2 --output-dir path/to/output --answers path/to/insiders.csv
 ```
 
-The dashboard reads the files saved by the scripts above. Set the two folder
-paths at the top of `src/app.py` to your own folders.
+The three path options are optional. Their defaults are `D:\ueba-data\r4.2`,
+`D:\ueba-data\output`, and `D:\ueba-data\answers\insiders.csv`. You can also
+set `UEBA_DATA_DIR`, `UEBA_OUTPUT_DIR`, and `UEBA_ANSWERS` in the environment;
+command-line path options take precedence. Set `UEBA_OUTPUT_DIR` and
+`UEBA_ANSWERS` for the dashboard too when using custom paths.
+
+3. Open the local dashboard:
+
+```
+python -m streamlit run src/app.py --server.address=127.0.0.1
+```
+
+The dashboard requires `features_daily.csv` and `alerts_explained.csv` from
+the pipeline. The `explain.py` stage creates `alerts_explained.csv`; it is
+required for the dashboard. Run `error_analysis.py`, `naive_baseline.py`, and
+`zscore_baseline.py` separately for the documented comparisons.
+
+`evaluate.py` also accepts paths and a daily queue size, for example:
+
+```
+python src/evaluate.py --alerts path/to/alerts_users.csv --answers path/to/insiders.csv --scored path/to/features_scored.csv --daily-top-n 10
+```
+
+All four options are optional; path defaults follow the shared configuration
+and `UEBA_OUTPUT_DIR` / `UEBA_ANSWERS` environment variables. The daily queue
+defaults to 10 scored user-days per calendar day. It is an illustrative
+retrospective analysis, not a live alerting policy.
 
 ## Repository layout
 

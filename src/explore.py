@@ -1,9 +1,13 @@
 # explore.py - first look at the CERT r4.2 logs
 import pandas as pd
-from pathlib import Path
+
+if __package__:
+    from .config import get_paths
+else:
+    from config import get_paths
 
 # Folder where we extracted the data (outside the GitHub project)
-DATA_DIR = Path(r"D:\ueba-data\r4.2")
+DATA_DIR = get_paths().data_dir
 
 # The three logs that match our scope
 FILES = ["logon.csv", "device.csv", "file.csv"]

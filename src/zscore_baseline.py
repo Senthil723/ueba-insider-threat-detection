@@ -1,11 +1,16 @@
 # zscore_baseline.py - per-user z-scores with NO machine learning model
 import numpy as np
 import pandas as pd
-from pathlib import Path
 from sklearn.metrics import roc_auc_score
 
-OUT_DIR = Path(r"D:\ueba-data\output")
-ANSWERS = Path(r"D:\ueba-data\answers\insiders.csv")
+if __package__:
+    from .config import get_paths
+else:
+    from config import get_paths
+
+PATHS = get_paths()
+OUT_DIR = PATHS.output_dir
+ANSWERS = PATHS.answers_path
 
 # features_scored.csv already holds the version 1 z-scores
 # (USB and file z-scores clipped at 0, 10-day minimum history)

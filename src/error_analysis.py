@@ -1,9 +1,14 @@
 # error_analysis.py - why were some non-insiders ranked high? (no user IDs printed)
 import pandas as pd
-from pathlib import Path
 
-OUT_DIR = Path(r"D:\ueba-data\output")
-ANSWERS = Path(r"D:\ueba-data\answers\insiders.csv")
+if __package__:
+    from .config import get_paths
+else:
+    from config import get_paths
+
+PATHS = get_paths()
+OUT_DIR = PATHS.output_dir
+ANSWERS = PATHS.answers_path
 
 alerts = pd.read_csv(OUT_DIR / "alerts_users.csv", parse_dates=["day"])
 scored = pd.read_csv(OUT_DIR / "features_scored.csv", parse_dates=["day"])

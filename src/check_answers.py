@@ -1,8 +1,12 @@
 # check_answers.py - count the r4.2 insiders per scenario (counts only)
 import pandas as pd
-from pathlib import Path
 
-ANSWERS = Path(r"D:\ueba-data\answers\insiders.csv")
+if __package__:
+    from .config import get_paths
+else:
+    from config import get_paths
+
+ANSWERS = get_paths().answers_path
 
 df = pd.read_csv(ANSWERS)
 print("columns:", list(df.columns))

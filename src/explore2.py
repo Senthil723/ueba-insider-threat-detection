@@ -1,8 +1,12 @@
 # explore2.py - dates, users, and activity types
 import pandas as pd
-from pathlib import Path
 
-DATA_DIR = Path(r"D:\ueba-data\r4.2")
+if __package__:
+    from .config import get_paths
+else:
+    from config import get_paths
+
+DATA_DIR = get_paths().data_dir
 
 # usecols loads only the columns we need (skips the big "content" column)
 logon = pd.read_csv(DATA_DIR / "logon.csv", usecols=["date", "user", "pc", "activity"])

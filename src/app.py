@@ -1,14 +1,16 @@
 # app.py - local analyst dashboard for the UEBA alert results
-# Run from the project folder with:  streamlit run src/app.py
+# Run from the project folder with:
+# python -m streamlit run src/app.py --server.address=127.0.0.1
 # Local use only: the dataset licence does not allow publishing the data.
 import pandas as pd
 import streamlit as st
 from pathlib import Path
 from sklearn.metrics import roc_auc_score
+from config import get_paths
 
-# Folders where the earlier scripts saved their results (outside the repo)
-OUT_DIR = Path(r"D:\ueba-data\output")
-ANSWERS = Path(r"D:\ueba-data\answers\insiders.csv")
+PATHS = get_paths()
+OUT_DIR = PATHS.output_dir
+ANSWERS = PATHS.answers_path
 
 # Links to the MITRE pages checked earlier
 MITRE_LINKS = {
@@ -19,21 +21,26 @@ MITRE_LINKS = {
 st.set_page_config(page_title="UEBA Insider Threat Dashboard", layout="wide")
 
 
-# ---------- loading (cached so the files are read only once) ----------
-@st.cache_data
-def load_alerts():
-    df = pd.read_csv(OUT_DIR / "alerts_explained.csv", parse_dates=["day"])
+# ---------- loading (file signatures invalidate cached reads) ----------
+def file_signature(path: Path):
+    stat = path.stat()
+    return stat.st_mtime_ns, stat.st_size
+
+
+@st.cache_data(max_entries=2)
+def load_alerts(path: Path, signature: tuple[int, int]):
+    df = pd.read_csv(path, parse_dates=["day"])
     return df.sort_values("rank").reset_index(drop=True)
 
 
-@st.cache_data
-def load_daily():
-    return pd.read_csv(OUT_DIR / "features_daily.csv", parse_dates=["day"])
+@st.cache_data(max_entries=2)
+def load_daily(path: Path, signature: tuple[int, int]):
+    return pd.read_csv(path, parse_dates=["day"])
 
 
-@st.cache_data
-def load_key():
-    key = pd.read_csv(ANSWERS)
+@st.cache_data(max_entries=2)
+def load_key(path: Path, signature: tuple[int, int]):
+    key = pd.read_csv(path)
     return key[key["dataset"] == 4.2][["user"]].assign(is_insider=1)
 
 
@@ -49,16 +56,39 @@ def hhmm(x):
 
 
 # ---------- check the result files exist ----------
-needed = [OUT_DIR / "alerts_explained.csv", OUT_DIR / "features_daily.csv"]
+alert_path = OUT_DIR / "alerts_explained.csv"
+daily_path = OUT_DIR / "features_daily.csv"
+needed = [alert_path, daily_path]
 missing = [p.name for p in needed if not p.exists()]
 if missing:
     st.error(
         "Missing result files: " + ", ".join(missing)
-        + ". Run features.py, baseline.py, model.py and explain.py first."
+        + ". Run run_pipeline.py first."
     )
     st.stop()
 
-alerts = load_alerts()
+try:
+    alert_signature = file_signature(alert_path)
+    daily_signature = file_signature(daily_path)
+    if alert_signature[0] < daily_signature[0]:
+        st.error(
+            "features_daily.csv is newer than alerts_explained.csv. "
+            "Finish the pipeline before opening the dashboard."
+        )
+        st.stop()
+    alerts = load_alerts(alert_path, alert_signature)
+    daily_all = load_daily(daily_path, daily_signature)
+    if (file_signature(alert_path) != alert_signature
+            or file_signature(daily_path) != daily_signature):
+        st.error("Result files changed while loading. Rerun after the pipeline finishes.")
+        st.stop()
+except (OSError, pd.errors.ParserError, ValueError) as exc:
+    st.error(f"Could not read result files: {exc}")
+    st.stop()
+
+if alerts.empty:
+    st.error("alerts_explained.csv contains no alerts. Run the pipeline first.")
+    st.stop()
 
 
 def severity(rank):
@@ -120,7 +150,6 @@ tab_over, tab_queue, tab_detail, tab_eval = st.tabs(
 # ---------- tab 0: SOC overview ----------
 with tab_over:
     sev_counts = view["severity"].value_counts()
-    daily_all = load_daily()
     k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric("Users monitored", daily_all["user"].nunique())
     k2.metric("Alerts in view", len(view))
@@ -273,13 +302,12 @@ with tab_detail:
                     st.markdown(f"- {tid}")
             st.caption("See docs/triage-guide.md for escalation guidance.")
 
-        # ----- activity timeline around the flagged day -----
-        st.subheader("Activity around the flagged day")
+        # ----- activity timeline ending on the flagged day -----
+        st.subheader("Activity up to the flagged day")
         days_before = st.slider("Days before the flagged day", 14, 180, 60)
-        daily = load_daily()
-        u = daily[daily["user"] == row["user"]].sort_values("day")
+        u = daily_all[daily_all["user"] == row["user"]].sort_values("day")
         start = row["day"] - pd.Timedelta(days=days_before)
-        end = row["day"] + pd.Timedelta(days=7)
+        end = row["day"]
         win = u[(u["day"] >= start) & (u["day"] <= end)].set_index("day")
 
         if win.empty:
@@ -296,22 +324,31 @@ with tab_detail:
                 st.caption("Files copied to USB per day")
                 st.bar_chart(win["files_copied"])
             st.caption(
-                f"The flagged day is {row['day'].date()}. Days with no activity "
-                "are not in the data and appear as gaps."
+                f"The flagged day is {row['day'].date()}. This view ends on "
+                "that day. Days with no activity are not in the data and "
+                "appear as gaps."
             )
 
 # ---------- tab 3: evaluation ----------
 with tab_eval:
-    st.subheader("How well did the ranking match the answer key?")
+    st.subheader("How well did the retrospective user ranking match the answer key?")
     st.caption(
-        "Counts only. The answer key is used for evaluation, never for training "
-        "or for choosing settings. Dense-needle synthetic data: real-world "
-        "precision would be much lower."
+        "Counts only. The answer key was not used to train the model or choose "
+        "the original scoring settings. Dense-needle synthetic data: "
+        "real-world precision would be much lower."
     )
     if not ANSWERS.exists():
         st.info("Answer key not found, so the evaluation is hidden.")
     else:
-        key = load_key()
+        try:
+            answer_signature = file_signature(ANSWERS)
+            key = load_key(ANSWERS, answer_signature)
+            if file_signature(ANSWERS) != answer_signature:
+                st.error("Answer key changed while loading. Rerun the dashboard.")
+                st.stop()
+        except (OSError, pd.errors.ParserError, ValueError) as exc:
+            st.error(f"Could not read the answer key: {exc}")
+            st.stop()
         ev = alerts[["user", "rank", "anomaly_score"]].merge(key, on="user", how="left")
         ev["is_insider"] = ev["is_insider"].fillna(0).astype(int)
         ev = ev.sort_values("rank")

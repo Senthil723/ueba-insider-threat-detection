@@ -1,63 +1,174 @@
-# model.py - score every user-day with Isolation Forest, then rank users
-import pandas as pd
+"""Score user-days with Isolation Forest and rank each user's highest day."""
+
+import argparse
+from datetime import date
 from pathlib import Path
-from sklearn.ensemble import IsolationForest
 
-OUT_DIR = Path(r"D:\ueba-data\output")
-feat = pd.read_csv(OUT_DIR / "features_baseline.csv", parse_dates=["day"])
+import pandas as pd
 
-# Only score days where the user has enough earlier history
+
 MIN_HISTORY = 10
-feat = feat[feat["past_days"] >= MIN_HISTORY].copy()
-
-# Only INCREASES in USB use and file copies matter for theft, so clip at 0.
-# Logon time stays two-sided: too early and too late are both unusual.
-feat["usb_connects_z"] = feat["usb_connects_z"].clip(lower=0)
-feat["files_copied_z"] = feat["files_copied_z"].clip(lower=0)
-
 MODEL_COLS = ["first_logon_z", "usb_connects_z", "files_copied_z", "first_usb_use"]
 
-# The few days with no logon have no logon z-score: treat as "no deviation known"
-print("missing z-scores filled with 0:", int(feat[MODEL_COLS].isna().sum().sum()))
-feat[MODEL_COLS] = feat[MODEL_COLS].fillna(0)
 
-# Fixed settings. They are written in docs/design-decisions.md and
-# must NOT be tuned by looking at the answer key.
-model = IsolationForest(
-    n_estimators=200,        # number of random trees
-    contamination="auto",    # let scikit-learn pick the internal threshold
-    random_state=42,         # same result every run
-    n_jobs=-1,               # use all CPU cores
-)
-model.fit(feat[MODEL_COLS])
+def _output_dir_from_config():
+    # The package import supports tests; the direct import supports python src/model.py.
+    try:
+        from .config import get_paths
+    except ImportError:
+        from config import get_paths
+    return get_paths().output_dir
 
-# score_samples is HIGHER for normal days, so flip the sign:
-# higher anomaly_score = more unusual
-feat["anomaly_score"] = -model.score_samples(feat[MODEL_COLS])
 
-# Which signal pushed the day the most? (seed of the "why flagged" text)
-signals = feat[["first_logon_z", "usb_connects_z", "files_copied_z"]].abs()
-feat["top_signal"] = signals.idxmax(axis=1)
-feat.loc[feat["first_usb_use"] == 1, "top_signal"] = "first_usb_use"
+def prepare_features(frame):
+    """Apply the version 1 eligibility, clipping, and missing-value rules."""
+    required = {"user", "day", "past_days", *MODEL_COLS}
+    missing = sorted(required - set(frame.columns))
+    if missing:
+        raise ValueError(f"features are missing columns: {', '.join(missing)}")
+    if frame["user"].isna().any() or frame["day"].isna().any():
+        raise ValueError("features contain a missing user or day")
 
-# User risk = the user's single highest daily score (a design choice)
-idx = feat.groupby("user")["anomaly_score"].idxmax()
-alerts = (
-    feat.loc[idx, ["user", "day", "anomaly_score", "top_signal"]]
-    .sort_values("anomaly_score", ascending=False)
-    .reset_index(drop=True)
-)
-alerts["rank"] = alerts.index + 1
+    feat = frame.copy()
+    feat["day"] = pd.to_datetime(feat["day"], format="mixed", errors="raise").dt.normalize()
+    feat["past_days"] = pd.to_numeric(feat["past_days"], errors="raise")
+    if feat["past_days"].isna().any():
+        raise ValueError("features contain a missing past_days value")
+    feat = feat.loc[feat["past_days"] >= MIN_HISTORY].copy()
+    if feat.empty:
+        raise ValueError("no user-days have enough earlier history")
+    if feat.duplicated(["user", "day"]).any():
+        raise ValueError("features contain duplicate eligible user-days")
 
-print("user-days scored:", len(feat))
-print("users ranked:", len(alerts))
-print()
-print("daily anomaly score percentiles:")
-print(feat["anomaly_score"].describe(percentiles=[0.5, 0.9, 0.99, 0.999]))
-print()
-print("top 10 alerts (user IDs are in the saved file, not printed):")
-print(alerts.head(10).drop(columns="user").to_string(index=False))
+    for col in MODEL_COLS:
+        feat[col] = pd.to_numeric(feat[col], errors="raise")
+    feat["usb_connects_z"] = feat["usb_connects_z"].clip(lower=0)
+    feat["files_copied_z"] = feat["files_copied_z"].clip(lower=0)
+    feat[MODEL_COLS] = feat[MODEL_COLS].fillna(0)
+    return feat
 
-feat.to_csv(OUT_DIR / "features_scored.csv", index=False)
-alerts.to_csv(OUT_DIR / "alerts_users.csv", index=False)
-print("saved to", OUT_DIR)
+
+def split_temporal(feat, train_through):
+    """Split eligible rows by an inclusive training cutoff, independent of labels."""
+    cutoff = pd.Timestamp(train_through).normalize()
+    if pd.isna(cutoff):
+        raise ValueError("training cutoff must be a date")
+    days = pd.to_datetime(feat["day"], format="mixed", errors="raise").dt.normalize()
+    train = feat.loc[days <= cutoff].copy()
+    later = feat.loc[days > cutoff].copy()
+    train["day"] = days.loc[train.index]
+    later["day"] = days.loc[later.index]
+    if train.empty or later.empty:
+        raise ValueError("training and later scoring periods must both contain eligible days")
+    if train["day"].max() >= later["day"].min():
+        raise ValueError("training and later scoring periods overlap")
+    return train, later
+
+
+def fit_isolation_forest(train):
+    """Fit the fixed version 1 forest on the supplied eligible training rows."""
+    from sklearn.ensemble import IsolationForest
+
+    model = IsolationForest(
+        n_estimators=200,
+        contamination="auto",
+        random_state=42,
+        n_jobs=-1,
+    )
+    model.fit(train[MODEL_COLS])
+    return model
+
+
+def score_days(feat, model):
+    """Score only the supplied rows; larger anomaly_score means more unusual."""
+    scored = feat.copy()
+    scored["anomaly_score"] = -model.score_samples(scored[MODEL_COLS])
+    signals = scored[["first_logon_z", "usb_connects_z", "files_copied_z"]].abs()
+    scored["top_signal"] = signals.idxmax(axis=1)
+    scored.loc[scored["first_usb_use"] == 1, "top_signal"] = "first_usb_use"
+    return scored
+
+
+def rank_users(scored):
+    """Rank users by their single highest scored day, as in version 1."""
+    if scored.empty:
+        raise ValueError("no scored user-days to rank")
+    idx = scored.groupby("user")["anomaly_score"].idxmax()
+    alerts = (
+        scored.loc[idx, ["user", "day", "anomaly_score", "top_signal"]]
+        .sort_values("anomaly_score", ascending=False)
+        .reset_index(drop=True)
+    )
+    alerts["rank"] = alerts.index + 1
+    return alerts
+
+
+def _parse_cutoff(value):
+    try:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("cutoff must be YYYY-MM-DD") from exc
+    if parsed.isoformat() != value:
+        raise argparse.ArgumentTypeError("cutoff must be YYYY-MM-DD")
+    return parsed
+
+
+def _report_and_save(scored, alerts, output_dir):
+    print("user-days scored:", len(scored))
+    print("users ranked:", len(alerts))
+    print()
+    print("daily anomaly score percentiles:")
+    print(scored["anomaly_score"].describe(percentiles=[0.5, 0.9, 0.99, 0.999]))
+    print()
+    print("top 10 alerts (user IDs are in the saved file, not printed):")
+    print(alerts.head(10).drop(columns="user").to_string(index=False))
+    print()
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    scored.to_csv(output_dir / "features_scored.csv", index=False)
+    alerts.to_csv(output_dir / "alerts_users.csv", index=False)
+    print("saved to", output_dir)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--train-through", type=_parse_cutoff, metavar="YYYY-MM-DD",
+                        help="fit on eligible days through this date; score later days only")
+    parser.add_argument("--temporal-output-dir", type=Path,
+                        help="separate directory for temporal scored and ranked CSVs")
+    args = parser.parse_args(argv)
+    if args.temporal_output_dir is not None and args.train_through is None:
+        parser.error("--temporal-output-dir requires --train-through")
+
+    source_dir = _output_dir_from_config()
+    raw = pd.read_csv(source_dir / "features_baseline.csv", parse_dates=["day"])
+    eligible = raw.loc[pd.to_numeric(raw["past_days"], errors="raise") >= MIN_HISTORY]
+    print("missing z-scores filled with 0:", int(eligible[MODEL_COLS].isna().sum().sum()))
+    feat = prepare_features(raw)
+
+    if args.train_through is None:
+        train = feat
+        to_score = feat
+        output_dir = source_dir
+    else:
+        train, to_score = split_temporal(feat, args.train_through)
+        output_dir = args.temporal_output_dir or (
+            source_dir / f"temporal_train_through_{args.train_through.isoformat()}"
+        )
+        if output_dir.resolve() == source_dir.resolve():
+            parser.error("temporal output directory must differ from the version 1 output directory")
+        print("train through:", args.train_through.isoformat())
+        print("eligible training user-days:", len(train))
+        print("later eligible user-days to score:", len(to_score))
+        print("training period:", train["day"].min().date(), "to", train["day"].max().date())
+        print("scoring period:", to_score["day"].min().date(), "to", to_score["day"].max().date())
+        print()
+
+    model = fit_isolation_forest(train)
+    scored = score_days(to_score, model)
+    alerts = rank_users(scored)
+    _report_and_save(scored, alerts, output_dir)
+
+
+if __name__ == "__main__":
+    main()

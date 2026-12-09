@@ -1,11 +1,16 @@
 # naive_baseline.py - simple global rules to compare with the Isolation Forest
 import numpy as np
 import pandas as pd
-from pathlib import Path
 from sklearn.metrics import roc_auc_score
 
-OUT_DIR = Path(r"D:\ueba-data\output")
-ANSWERS = Path(r"D:\ueba-data\answers\insiders.csv")
+if __package__:
+    from .config import get_paths
+else:
+    from config import get_paths
+
+PATHS = get_paths()
+OUT_DIR = PATHS.output_dir
+ANSWERS = PATHS.answers_path
 
 feat = pd.read_csv(OUT_DIR / "features_daily.csv", parse_dates=["day"])
 key = pd.read_csv(ANSWERS)
